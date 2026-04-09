@@ -1,0 +1,322 @@
+================================================================================
+CS39006: Networks Laboratory 
+Mini Project 1: KTP (KGP Transport Protocol)
+Documentation File
+================================================================================
+
+Group Details:(ONLY ONE MEMBER)
+  Member Name        : Rakshita
+  Member Roll Number : 23CS30043
+
+
+================================================================================
+SECTION 1: RESULTS TABLE — Average Transmissions per Message for Varying P
+================================================================================
+
+File used for testing  : input1.txt (100 KB)
+Messages generated     : ceil(100000/512) + 1 [EOF marker] = 197
+Timeout T              : 5 seconds
+Window size            : 10 messages (BUFFER_SIZE)
+Message size           : 512 bytes (MESSAGE_SIZE)
+
+Formula:
+  avg = total_transmissions / total_messages
+  where total_transmissions counts every sendto() call made by Thread S
+  (both new sends and retransmissions after timeout), and total_messages
+  counts every successful k_sendto() call made by user1 (i.e., every message
+  successfully written to the send buffer — ENOSPACE retries are NOT counted).
+
++----------------------+--------------------+--------------------------------------+
+| Drop probability (p) | Total Transmissions| Avg transmissions per message        |
++----------------------+--------------------+--------------------------------------+
+| 0.00                 |        197         |              1.000                   |
+| 0.05                 |        242         |              1.228                   |
+| 0.10                 |        266         |              1.350                   |
+| 0.15                 |        302         |              1.533                   |
+| 0.20                 |        368         |              1.868                   |
+| 0.25                 |        430         |              2.183                   |
+| 0.30                 |        511         |              2.594                   |
+| 0.35                 |        598         |              3.036                   |
+| 0.40                 |        693         |              3.518                   |
+| 0.45                 |        789         |              4.005                   |
+| 0.50                 |        886         |              4.497                   |
++----------------------+--------------------+--------------------------------------+
+
+ ================================================================================
+SECTION 2: DATA STRUCTURES
+================================================================================
+ 
+--------------------------------------------------------------------------------
+2.1  Defined in ksocket.h
+--------------------------------------------------------------------------------
+ 
+### 2.1.1  KTPHeader  (struct, packed)
+ 
+4-byte fixed-size packet header placed at the front of every KTP packet.
+__attribute__((packed)) prevents padding between fields.
+ 
+┌──────────────┬───────────────┬──────────────────────────────────────────────────────┐
+│ Field        │ Type          │ Description                                          │
+├──────────────┼───────────────┼──────────────────────────────────────────────────────┤
+│ seq_no       │ unsigned char │ Sequence number of DATA packet (1-255, wraps to 0)   │
+│ type         │ unsigned char │ Packet type: DATA_MSG (1) or ACK_MSG (2)             │
+│ rwnd         │ unsigned char │ Receiver window size piggybacked on ACK packets      │
+│ ack_no       │ unsigned char │ Cumulative ACK sequence number                       │
+└──────────────┴───────────────┴──────────────────────────────────────────────────────┘
+ 
+### 2.1.2  KTPPacket  (struct, packed)
+ 
+Complete on-wire packet: KTPHeader (4 bytes) + fixed 512-byte payload.
+Shorter messages are zero-padded so every packet has the same wire size.
+ 
+┌──────────────┬───────────────┬──────────────────────────────────────────────────────┐
+│ Field        │ Type          │ Description                                          │
+├──────────────┼───────────────┼──────────────────────────────────────────────────────┤
+│ header       │ KTPHeader     │ The 4-byte header                                    │
+│ data[512]    │ char          │ Fixed-size payload carrying the application message  │
+└──────────────┴───────────────┴──────────────────────────────────────────────────────┘
+ 
+### 2.1.3  SendWindow  (struct)
+ 
+Sender-side sliding window state for one KTP socket.
+ 
+┌──────────────────────┬───────────────┬──────────────────────────────────────────────────────┐
+│ Field                │ Type          │ Description                                          │
+├──────────────────────┼───────────────┼──────────────────────────────────────────────────────┤
+│ window_size          │ int           │ Current window size; updated from piggybacked rwnd   │
+│ seq_number[]         │ unsigned char │ Sequence numbers sent but not yet acknowledged       │
+│ base                 │ unsigned char │ Oldest unacknowledged sequence number                │
+│ next_seq             │ unsigned char │ Next sequence number to assign; wraps 255->0         │
+└──────────────────────┴───────────────┴──────────────────────────────────────────────────────┘
+ 
+### 2.1.4  RecvWindow  (struct)
+ 
+Receiver-side window state for one KTP socket.
+ 
+┌──────────────────────┬───────────────┬──────────────────────────────────────────────────────┐
+│ Field                │ Type          │ Description                                          │
+├──────────────────────┼───────────────┼──────────────────────────────────────────────────────┤
+│ window_size          │ int           │ Free space in recv buffer; piggybacked as rwnd       │
+│ expected_seq[]       │ unsigned char │ Expected sequence numbers                            │
+│ last_ack             │ unsigned char │ Last cumulative ACK sent to sender                   │
+│ next_expected        │ unsigned char │ Next in-order sequence number awaited                │
+└──────────────────────┴───────────────┴──────────────────────────────────────────────────────┘
+ 
+### 2.1.5  KTPSocket  (struct)
+ 
+Complete state for one active KTP socket in shared memory.
+Accessed by user processes, Thread R, and Thread S — all under the mutex.
+ 
+┌──────────────────────┬────────────────────┬──────────────────────────────────────────────────────┐
+│ Field                │ Type               │ Description                                          │
+├──────────────────────┼────────────────────┼──────────────────────────────────────────────────────┤
+│ is_free              │ int                │ 1 = slot available, 0 = in use                       │
+│ pid                  │ pid_t              │ PID of owner process; used by garbage collector      │
+│ udp_sockfd           │ int                │ Underlying UDP fd; created by Thread R in its process│
+│ src_addr             │ struct sockaddr_in │ Local IP and port                                    │
+│ dest_addr            │ struct sockaddr_in │ Remote IP and port; used to verify incoming packets  │
+│ is_bound             │ int                │ Set to 1 by Thread R after successful bind()         │
+│ needs_bind           │ int                │ Set to 1 by k_bind() to signal Thread R              │
+│ send_buffer[]        │ KTPPacket          │ Circular send queue (BUFFER_SIZE = 10 slots)         │
+│ send_front           │ int                │ Head of send queue (oldest unACKed message)          │
+│ send_rear            │ int                │ Tail of send queue (next free slot)                  │
+│ recv_buffer[]        │ KTPPacket          │ Circular recv queue (BUFFER_SIZE = 10 slots)         │
+│ recv_front           │ int                │ Head of recv queue (oldest unread message)           │
+│ recv_rear            │ int                │ Tail of recv queue (next slot for Thread R)          │
+│ swnd                 │ SendWindow         │ Sender window state                                  │
+│ rwnd                 │ RecvWindow         │ Receiver window state                                │
+│ send_time[]          │ long               │ Timestamps (tv_sec) of last send per slot            │
+│ nospace_flag         │ int                │ Set when recv buffer full; cleared after dup ACK sent│
+└──────────────────────┴────────────────────┴──────────────────────────────────────────────────────┘
+ 
+### 2.1.6  SharedMemory  (struct)
+ 
+Top-level shared memory block; created by initksocket, attached by all user processes.
+ 
+┌──────────────────────┬──────────────────┬──────────────────────────────────────────────────────┐
+│ Field                │ Type             │ Description                                          │
+├──────────────────────┼──────────────────┼──────────────────────────────────────────────────────┤
+│ sockets[]            │ KTPSocket        │ Array of 10 socket entries; index = socket descriptor│
+│ lock                 │ pthread_mutex_t  │ PTHREAD_PROCESS_SHARED mutex protecting whole block  │
+│ total_transmissions  │ long             │ Count of all sendto() calls by Thread S              │
+│ total_messages       │ long             │ Count of successful k_sendto() calls by user1        │
+└──────────────────────┴──────────────────┴──────────────────────────────────────────────────────┘
+ 
+--------------------------------------------------------------------------------
+2.2  Defined in initksocket.c only
+--------------------------------------------------------------------------------
+ 
+### 2.2.1  HoldBuffer  (struct)
+ 
+Temporary store for out-of-order packets inside initksocket's process.
+Not in shared memory — only Thread R accesses it.
+ 
+┌──────────────┬───────────┬────────────────────────────────────────────────────────────────┐
+│ Field        │ Type      │ Description                                                    │
+├──────────────┼───────────┼────────────────────────────────────────────────────────────────┤
+│ pkts[]       │ KTPPacket │ Up to BUFFER_SIZE (10) out-of-order packets                    │
+│ count        │ int       │ Number of packets currently held                               │
+└──────────────┴───────────┴────────────────────────────────────────────────────────────────┘
+ 
+================================================================================
+SECTION 3: FUNCTIONS
+================================================================================
+ 
+--------------------------------------------------------------------------------
+3.1  Functions in ksocket.c  (compiled into libksocket.a)
+--------------------------------------------------------------------------------
+ 
+┌─────────────────────────────────┬──────────────────────────────────────────────────────────────┐
+│ Function                        │ Description                                                  │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ attach_shared_memory()          │ Lazily attaches the calling process to the shared memory     │
+│                                 │ segment. Called at the start of every public API function.   │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_get_stats()                   │ Reads total_transmissions and total_messages from shared     │
+│                                 │ memory. Called by user1 before k_close() for statistics.     │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_socket()                      │ Finds first free slot in sockets[], initialises it, returns  │
+│                                 │ index as KTP socket descriptor. Returns -1/ENOSPACE if full. │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_bind()                        │ Stores src/dest addresses, sets needs_bind=1, then blocks    │
+│                                 │ in 10ms loop until Thread R sets is_bound=1.                 │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_sendto()                      │ Writes 512-byte message into send buffer. Increments         │
+│                                 │ total_messages only on success (not on ENOSPACE retries).    │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_recvfrom()                    │ Reads oldest message from recv buffer. Does NOT clear        │
+│                                 │ nospace_flag — Thread R must send dup ACK first.             │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_close()                       │ Closes UDP socket fd and frees the shared memory slot.       │
+│                                 │ Caller must drain send buffer with k_send_done() first.      │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ k_send_done()                   │ Returns 1 when send_front == send_rear (all messages ACKed). │
+│                                 │ Used by user1 in polling loop before k_close().              │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ dropMessage(p)                  │ Returns 1 with probability p to simulate packet loss.        │
+│                                 │ Called once per packet in Thread R before type dispatch.     │
+└─────────────────────────────────┴──────────────────────────────────────────────────────────────┘
+ 
+--------------------------------------------------------------------------------
+3.2  Functions in initksocket.c  (compiled into the initk executable)
+--------------------------------------------------------------------------------
+ 
+┌──────────────────────────────────────┬────────────────────────────────────────────────────────────┐
+│ Function                             │ Description                                                │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ seq_le(a, b)                         │ Returns 1 if seq a <= b in circular (modular) sense.       │
+│                                      │ Uses (signed char)(a-b) <= 0 to handle 8-bit wraparound.   │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ init_shared_memory()                 │ Creates shared memory segment, zeroes it, initialises all  │
+│                                      │ socket slots and process-shared mutex.                     │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ send_ack(sock, ack_no)               │ Sends ACK packet with cumulative ack_no and current free   │
+│                                      │ space (rwnd) piggybacked. Called after in-order receive,   │
+│                                      │ on duplicate, and when nospace clears.                     │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ flush_hold_buffer(slot, sock)        │ Moves now-in-order held packets to recv_buffer in order.   │
+│                                      │ Loops until no more consecutive packets can be moved.      │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ check_nospace()  [KEY FIX]           │ If nospace_flag=1 and recv_buffer has free space, sends    │
+│                                      │ dup ACK with updated rwnd to wake stalled sender.          │
+│                                      │ Called at BOTTOM of EVERY Thread R iteration to prevent    │
+│                                      │ rwnd=0 deadlock.                                           │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ process_data_message(slot,sock,...)  │ Handles incoming DATA packet: verifies sender, checks      │
+│                                      │ duplicates in recv_buffer and hold[], stores in-order      │
+│                                      │ packets in recv_buffer, out-of-order in hold[],            │
+│                                      │ calls flush_hold_buffer(), sends cumulative ACK.           │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ process_ack_message(sock, packet)    │ Handles incoming ACK: updates swnd.window_size from rwnd   │
+│                                      │ (flow control), removes all ACKed entries from send_buffer │
+│                                      │ using modular seq_le() comparison.                         │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ thread_R()                           │ Receiver thread. Each loop:                                │
+│                                      │ (0) creates/binds UDP sockets for needs_bind slots,        │
+│                                      │ (1) builds fd_set, calls select(500ms),                    │
+│                                      │ (2) calls recvfrom(), dropMessage(), dispatches packet,    │
+│                                      │ (3) calls check_nospace() unconditionally at bottom.       │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ thread_S()                           │ Sender thread. Wakes every T/2 seconds. For each socket:   │
+│                                      │ (1) if timeout (elapsed >= T), retransmits full window,    │
+│                                      │ (2) otherwise sends new messages up to window_size.        │
+│                                      │ Increments total_transmissions for every sendto() call.    │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ garbage_collector()                  │ Child process. Wakes every 10s, checks if owner process    │
+│                                      │ of each socket is alive via kill(pid,0). Cleans up dead    │
+│                                      │ socket entries to prevent orphaned shared memory slots.    │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ cleanup_handler(sig)                 │ SIGINT/SIGTERM handler. Cancels threads, kills GC,         │
+│                                      │ destroys mutex, detaches and removes shared memory.        │
+├──────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│ main()                               │ Seeds RNG, registers signal handlers, initialises shared   │
+│                                      │ memory, creates Thread R and Thread S, forks GC process,   │
+│                                      │ then joins threads (runs until Ctrl+C).                    │
+└──────────────────────────────────────┴────────────────────────────────────────────────────────────┘
+ 
+================================================================================
+SECTION 4: KEY DESIGN DECISIONS
+================================================================================
+ 
+4.1  Why UDP sockets are created in initksocket, not user processes
+  File descriptors are process-local. A socket fd created in the user process
+  is invalid in initksocket's Thread R. k_bind() signals Thread R via
+  needs_bind=1; Thread R creates and binds the fd in its own process space.
+ 
+4.2  Single global mutex instead of per-socket semaphores
+  One PTHREAD_PROCESS_SHARED mutex protects the entire SharedMemory block.
+  Simpler design; acceptable performance for MAX_SOCKETS=10 with short
+  critical sections.
+ 
+4.3  In-order delivery via HoldBuffer
+  Out-of-order packets go to HoldBuffer (not recv_buffer directly).
+  flush_hold_buffer() delivers them to recv_buffer only after all earlier
+  packets arrive, guaranteeing k_recvfrom() delivers in strict sequence order.
+ 
+4.4  8-bit sequence number wraparound
+  seq_le() with (signed char)(a-b) <= 0 handles 255->0 wrap correctly.
+  Safe because window size (10) is far below 128 (the ambiguity threshold).
+ 
+4.5  rwnd=0 deadlock prevention via check_nospace()
+  check_nospace() runs every Thread R iteration. When user2 reads a message,
+  Thread R detects freed space within ~100ms and sends a dup ACK with updated
+  rwnd, waking the stalled sender.
+ 
+================================================================================
+SECTION 5: PROTOCOL DETAILS
+================================================================================
+ 
+The KTP protocol implements reliable data transfer over UDP with the following
+features:
+ 
+1. Packet Format:
+   - Header (4 bytes):
+     - Sequence number  - 1 byte  (8-bit, wraps 255->0)
+     - Message type     - 1 byte  (DATA_MSG=1, ACK_MSG=2)
+     - Receiver window  - 1 byte  (rwnd piggybacked on ACKs)
+     - ACK number       - 1 byte  (cumulative ACK sequence number)
+   - Payload (512 bytes): Fixed-size data; shorter messages zero-padded
+ 
+2. Reliability Mechanisms:
+   - Sequence numbers for ordering and duplicate detection
+   - Cumulative ACKs for reliable delivery confirmation
+   - Timeout-based retransmission (Go-Back-N, T=5 seconds)
+   - Out-of-order buffering via HoldBuffer with in-order delivery guarantee
+ 
+3. Flow Control:
+   - Sliding window based (window size = 10 messages)
+   - rwnd piggybacked on every ACK to signal receiver buffer availability
+   - Sender stops when rwnd=0; woken by duplicate ACK when space frees up
+ 
+4. Implementation:
+   - Shared memory (POSIX IPC) for inter-process communication between
+     initksocket daemon and user processes
+   - Process-shared pthread mutex for synchronisation
+   - Thread R for receiving packets and sending ACKs
+   - Thread S for sending new messages and handling retransmissions
+   - Forked garbage collector process for cleanup of dead sockets
+ 
+================================================================================
+END OF DOCUMENTATION
+================================================================================
+ 

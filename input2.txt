@@ -1,0 +1,63 @@
+Hi,
+
+We are pleased to confirm that your application has been accepted and we officially welcome you to The Big Code 2026!
+
+Please find the details for the upcoming Qualifier Round below:
+
+What’s next?
+
+ 
+Challenge Stage 	Schedule 	Format 	Access
+Qualifier Round 	You can take the test anytime between 11 AM to 7 PM on 14th March and 15th match 2026 i.e. Saturday and Sunday 	The round will consist of MCQs and one programming question 	You will receive the test link directly from HackerEarth.
+
+Please keep an eye on your inbox for updates from us and HackerEarth. 
+
+Reach out to support@hackerearth.com for any technical concerns regarding the qualifier round, or write to the-big-code-challenge-india@google.com for any other queries.
+
+Please do not share this email with anyone else.
+
+*All students confirmed to participate are based on the credibility of information shared during registrations. In the event that the information is found untrue, the student will be disqualified immediately. The Google Team will make the final decision.
+
+PS: Interested in career opportunities with Google either now or in the future? You can make applying to your future role at Google easier than ever by completing your Google Careers profile today.
+
+Regards,
+
+Google India Talent Engagement
+udcbdkcnd
+sdcjbdcd
+cskdkjcbdkcd
+cdjcbndlc
+ddkcbdnxc
+Bug 1 — "Bad file descriptor" in Thread R and Thread S
+Cause: Thread R calls select() with max_fd + 1 but the UDP socket file descriptors created by k_socket() in user1/user2 are not visible to initksocket's process — they live in a different process. The udp_sockfd integer stored in shared memory is a file descriptor number that is only valid in the process that called socket(). In initksocket's process, that fd number either doesn't exist or points to something else entirely.
+The fix: The UDP socket must be created by initksocket, not by the user process. Move socket() creation out of k_socket() in ksocket.c and into Thread R (or into a setup step that initksocket performs when it detects a new socket slot filled).
+The cleanest approach: when Thread R sees a slot that is allocated (is_free == 0) but has udp_sockfd == -1, it creates the UDP socket itself and fills in the fd.
+Here's exactly what to change:
+In ksocket.c — k_socket(): stop creating the UDP socket
+send_done() prototype added — lets user1 poll before closing
+sys/time.h included for gettimeofday
+
+ksocket.c
+
+k_bind — now calls bind() syscall directly and sets is_bound = 1 only on success. Thread R no longer needs to retry this.
+k_sendto — uses memcpy instead of strncpy (binary safe), returns MESSAGE_SIZE not strlen
+k_recvfrom — uses memcpy instead of strncpy, returns MESSAGE_SIZE, clears nospace_flag after freeing a recv slot
+k_send_done() — new function, returns 1 when send_front == send_rear
+init_shared_memory renamed to attach_shared_memory — it now only attaches, never initialises (init is initksocket's job)
+
+user1.c
+
+Reads a real file in MESSAGE_SIZE chunks via fread
+No sleep() between sends — 
+Bug 3 — k_recvfrom doesn't update rwnd after reading
+When the user reads a message out of recv_buffer, free space increases — but nothing notifies Thread R to update rwnd. Thread R computes free space dynamically from recv_front/recv_rear each time it sends an ACK, so the computation itself is fine. However, you need to also clear nospace_flag here if space is now available, otherwise Thread R might send a spurious duplicate ACK when the flag is already stale:
+c// After advancing recv_front in k_recvfrom:
+sock->recv_front = (sock->recv_front + 1) % BUFFER_SIZE;
+
+// Add this:
+if (sock->nospace_flag) {
+    sock->nospace_flag = 0;  // Thread R will re-evaluate on next timeout
+}
+
+Bug 4 — k_socket initialises send_rear/recv_rear but mutex might not exist yet
+k_socket calls pthread_mutex_lock(&shm->lock) before initksocket has run pthread_mutex_init. If a user calls k_socket before starting initksocket, this is undefined behaviour. You should document in the header that initksocket must be started first, and add a guard:
